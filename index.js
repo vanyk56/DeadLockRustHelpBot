@@ -31,9 +31,16 @@ const TICKET_CATEGORY_ID = process.env.TICKET_CATEGORY_ID?.trim() || null;
 const configuredColor = process.env.BRAND_COLOR?.trim().replace(/^#/, '') || '';
 const BRAND_COLOR = /^[\da-f]{6}$/i.test(configuredColor) ? parseInt(configuredColor, 16) : 0xF446CB;
 const MESSAGE_CONTENT = process.env.ENABLE_MESSAGE_CONTENT === 'true';
-const AI_BASE_URL = process.env.AI_BASE_URL?.trim().replace(/\/+$/, '') || 'https://openrouter.ai/api/v1';
-const AI_API_KEY = process.env.AI_API_KEY?.trim() || process.env.OPENROUTER_API_KEY?.trim() || null;
-const AI_MODEL = process.env.AI_MODEL?.trim() || process.env.OPENROUTER_MODEL?.trim() || 'anthropic/claude-haiku-5.5';
+const AI_BASE_URL = process.env.AI_BASE_URL?.trim().replace(/\/+$/, '') || 'https://api.river.ai/v1';
+const AI_USES_RIVER = AI_BASE_URL.startsWith('https://api.river.ai/');
+const AI_USES_OPENROUTER = AI_BASE_URL.startsWith('https://openrouter.ai/');
+const AI_API_KEY = (AI_USES_RIVER && process.env.RIVER_API_KEY?.trim())
+  || process.env.AI_API_KEY?.trim()
+  || (AI_USES_OPENROUTER && process.env.OPENROUTER_API_KEY?.trim())
+  || null;
+const AI_MODEL = process.env.AI_MODEL?.trim()
+  || (AI_USES_OPENROUTER && (process.env.OPENROUTER_MODEL?.trim() || 'anthropic/claude-haiku-5.5'))
+  || 'deepseek-ai/DeepSeek-V4.1-Flash';
 const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID?.trim() || process.env.SUPPORT_ROLE_ID?.trim() || null;
 const SERVER_NAME = process.env.SERVER_NAME?.trim() || 'DeadLockRust';
 const SERVER_CONNECT = (process.env.SERVER_CONNECT?.trim() || '').replace(/^connect\s+/i, '');
@@ -686,7 +693,50 @@ function parseVerdict(raw, allowedActions = ['reply', 'close', 'escalate']) {
   throw new Error('ИИ вернул ответ не в формате JSON');
 }
 
+async function riverImagePart(part) {
+  try {
+    const url = new URL(part.image_url.url);
+    if (url.protocol !== 'https:' || !['cdn.discordapp.com', 'media.discordapp.net'].includes(url.host)) {
+      throw new Error('недопустимый адрес вложения');
+    }
+    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8_000) });
+    const mimeType = response.headers.get('content-type')?.split(';')[0];
+    if (!response.ok || !response.body || !['image/png', 'image/jpeg'].includes(mimeType)) {
+      await response.body?.cancel();
+      throw new Error('изображение недоступно или имеет неподдерживаемый формат');
+    }
+
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > VISION_MAX_BYTES) throw new Error('превышен размер изображения');
+      chunks.push(chunk);
+    }
+    if (size === 0) throw new Error('пустое изображение');
+
+    const base64 = Buffer.concat(chunks).toString('base64');
+    return { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64}` } };
+  } catch {
+    return { type: 'text', text: '[Скриншот прикреплён в Discord, но недоступен для ИИ. Содержимое оценивает администрация.]' };
+  }
+}
+
+async function riverHistory(history) {
+  return Promise.all(history.map(async (message) => {
+    if (!Array.isArray(message.content)) return message;
+    const content = await Promise.all(message.content.map((part) =>
+      part.type === 'image_url' ? riverImagePart(part) : part
+    ));
+    if (content.every((part) => part.type === 'text')) {
+      return { ...message, content: content.map((part) => part.text).join('\n') };
+    }
+    return { ...message, content };
+  }));
+}
+
 async function callLLM(systemPrompt, history, allowedActions) {
+  const requestHistory = AI_USES_RIVER ? await riverHistory(history) : history;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 45_000);
   try {
@@ -701,17 +751,23 @@ async function callLLM(systemPrompt, history, allowedActions) {
         model: AI_MODEL,
         temperature: 0.2,
         max_tokens: 1000,
-        messages: [{ role: 'system', content: systemPrompt }, ...history],
+        messages: [{ role: 'system', content: systemPrompt }, ...requestHistory],
+        ...(AI_USES_RIVER ? { response_format: { type: 'json_object' } } : {}),
       }),
     });
+    const requestId = res.headers.get('x-river-request-id');
     if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new Error(`ИИ API ${res.status}: ${body.slice(0, 300)}`);
+      await res.body?.cancel();
+      throw new Error(`ИИ API HTTP ${res.status}${requestId ? ` (River request: ${requestId})` : ''}`);
     }
     const data = await res.json();
-    const raw = data.choices?.[0]?.message?.content;
-    if (!raw) throw new Error('пустой ответ модели');
-    return parseVerdict(raw, allowedActions);
+    const choice = data.choices?.[0];
+    if (choice?.finish_reason === 'length') throw new Error('модель не успела завершить ответ');
+    const raw = choice?.message?.content;
+    if (typeof raw !== 'string' || !raw.trim()) throw new Error('пустой ответ модели');
+    const verdict = parseVerdict(raw, allowedActions);
+    if (requestId) console.log(`[AI] River request: ${requestId}`);
+    return verdict;
   } finally {
     clearTimeout(timer);
   }

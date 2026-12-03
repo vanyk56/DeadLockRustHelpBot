@@ -27,11 +27,18 @@ Discord-бот поддержки DeadLockRust и плагин Rust для жа�
 | `SERVER_WIPE_SCHEDULE` | Расписание вайпов для `/server` и ИИ. |
 | `AI_RULES` | Правила DeadLockRust. В переменной можно использовать `\n` для переноса строки. Вопросы без ответа в правилах ИИ передаёт администрации. |
 | `ENABLE_MESSAGE_CONTENT` | Требуется для ИИ-триажа. Поставьте `true` и включите Message Content Intent в Developer Portal. |
-| `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | Настройки OpenAI-совместимого API. Укажите базовый URL без `/chat/completions`. Поддерживаются прежние имена `OPENROUTER_API_KEY` и `OPENROUTER_MODEL`. |
+| `RIVER_API_KEY` | Ключ из River Console. Для River предпочтительнее общего `AI_API_KEY`. |
+| `AI_BASE_URL`, `AI_MODEL` | По умолчанию `https://api.river.ai/v1` и `deepseek-ai/DeepSeek-V4.1-Flash`. Для другого OpenAI-совместимого API задайте его URL без `/chat/completions`, `AI_MODEL` и `AI_API_KEY`. Переменные `OPENROUTER_API_KEY` и `OPENROUTER_MODEL` применяются с адресом OpenRouter. |
 | `AI_IDLE_CLOSE_MINUTES` | Через сколько минут ожидания ответа игрока ИИ может закрыть тикет. По умолчанию 5. |
 | `GAME_API_SECRET` | Общий секрет между ботом и игровым плагином. Пока переменная пуста, обмен данными с Rust выключен. |
 
 Если включён ИИ-триаж, бот отвечает на вопросы по утверждённым правилам, уточняет детали и передаёт спорные случаи сотрудникам. Команда `/ai-off` передаёт конкретное обращение на ручное рассмотрение. Заявки в Staff и решения о наказаниях рассматривают люди.
+
+### River AI и DeepSeek
+
+В Discord Developer Portal включите **Message Content Intent**. В Railway Variables добавьте `ENABLE_MESSAGE_CONTENT=true` и `RIVER_API_KEY` из [River Console](https://console.river.ai/). Если в Railway заданы старые `AI_BASE_URL` или `AI_MODEL`, замените их значениями из таблицы. После редеплоя откройте тестовый тикет и напишите сообщение. При обработке запроса River в логах появится `[AI] River request:` с идентификатором.
+
+В запросы River передаётся текст тикета и до четырёх PNG/JPEG-изображений размером до 8 МБ каждое. Видео, GIF, WebP и недоступные вложения остаются в Discord для ручной проверки. Когда ИИ недоступен, обращение переходит администрации.
 
 ## Подключение игрового плагина
 
