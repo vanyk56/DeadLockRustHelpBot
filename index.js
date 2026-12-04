@@ -12,8 +12,8 @@ import {
   TextDisplayBuilder,
   SeparatorBuilder,
   SeparatorSpacingSize,
-  ChannelType,
   ModalBuilder,
+  LabelBuilder,
   TextInputBuilder,
   TextInputStyle,
 } from 'discord.js';
@@ -22,11 +22,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import 'dotenv/config';
 import { publishSupportPanel, supportFaq } from './support-panel.js';
+import {
+  appealCloseId, countThreadComplaints, forgetAppealThread, getThreadAppeal,
+  openAppealThread, supportChannelIssue, updateThreadAppeal,
+} from './appeal-threads.js';
 
 const TOKEN = process.env.TOKEN?.trim();
 const ROLE_ID = process.env.ROLE_ID?.trim() ?? '1424468163831005316';
 const SUPPORT_ROLE_ID = process.env.SUPPORT_ROLE_ID?.trim() || null;
-const TICKET_CATEGORY_ID = process.env.TICKET_CATEGORY_ID?.trim() || null;
 const configuredColor = process.env.BRAND_COLOR?.trim().replace(/^#/, '') || '';
 const BRAND_COLOR = /^[\da-f]{6}$/i.test(configuredColor) ? parseInt(configuredColor, 16) : 0xF446CB;
 const MESSAGE_CONTENT = process.env.ENABLE_MESSAGE_CONTENT === 'true';
@@ -354,7 +357,15 @@ function serverPanel() {
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.filter(Boolean).join('\n')));
 }
 
-function complaintWelcomePanel(member, display) {
+async function getAppeal(channel) {
+  return parseChannelTopic(channel?.topic) ?? await getThreadAppeal(channel);
+}
+
+function appealLabel(meta) {
+  return TICKET_TOPICS.find((topic) => topic.value === meta.value)?.label || 'Обращение';
+}
+
+function complaintWelcomePanel(member, display, closeId) {
   return new ContainerBuilder()
     .setAccentColor(BRAND_COLOR)
     .addTextDisplayComponents(
@@ -380,7 +391,7 @@ function complaintWelcomePanel(member, display) {
     .addActionRowComponents(
       new ActionRowBuilder().addComponents(
         new ButtonBuilder()
-          .setCustomId('ticket_close')
+          .setCustomId(closeId)
           .setLabel('Отозвать жалобу')
           .setEmoji('🗑')
           .setStyle(ButtonStyle.Danger)
@@ -388,7 +399,7 @@ function complaintWelcomePanel(member, display) {
     );
 }
 
-function ticketWelcomePanel(member, topic) {
+function ticketWelcomePanel(member, topic, closeId) {
   const lines = [
     `# 🎫 Тикет: ${topic.label}`,
     `> Открыл: ${member}`,
@@ -455,7 +466,7 @@ function ticketWelcomePanel(member, topic) {
     .addActionRowComponents(
       new ActionRowBuilder().addComponents(
         new ButtonBuilder()
-          .setCustomId('ticket_close')
+          .setCustomId(closeId)
           .setLabel('Закрыть тикет')
           .setEmoji('🔒')
           .setStyle(ButtonStyle.Danger)
@@ -740,8 +751,7 @@ async function runAITriage(channel, meta) {
       return;
     }
 
-    const parts = (channel.topic || '').split('|');
-    const topicLabel = parts[2]?.trim() || parts[1]?.trim() || 'Обращение';
+    const topicLabel = appealLabel(meta);
     const history = await buildHistory(channel, meta.userId);
     const verdict = await callLLM(buildSystemPrompt(topicLabel), history);
     if (humanTakeover.has(channel.id)) {
@@ -820,7 +830,7 @@ async function escalateTicket(channel, meta, verdict) {
     idleCloseTimers.delete(channel.id);
   }
   const roleId = STAFF_ROLE_ID;
-  if (roleId) {
+  if (roleId && !channel.isThread()) {
     const role = await channel.guild.roles.fetch(roleId).catch(() => null);
     if (role) {
       await channel.permissionOverwrites
@@ -838,8 +848,7 @@ async function escalateTicket(channel, meta, verdict) {
     }
   }
 
-  const parts = (channel.topic || '').split('|');
-  const label = parts[2]?.trim() || parts[1]?.trim() || 'Обращение';
+  const label = appealLabel(meta);
   const lines = [
     '🔴 **Нужно решение администрации**',
     '',
@@ -877,12 +886,6 @@ async function canManageRole(guild) {
 }
 
 async function checkTicketSetup(guild) {
-  const me = guild.members.me;
-  if (!me.permissions.has(PermissionFlagsBits.ManageChannels)) {
-    console.error(
-      `[${guild.name}] У бота нет права «Управлять каналами» — тикеты создать не получится. Пригласите бота заново с правами: Управление ролями, Управление каналами, Управление сообщениями.`
-    );
-  }
   if (SUPPORT_ROLE_ID) {
     const role = await guild.roles.fetch(SUPPORT_ROLE_ID).catch(() => null);
     if (!role) {
@@ -891,7 +894,7 @@ async function checkTicketSetup(guild) {
       console.log(`[${guild.name}] Роль поддержки в тикетах: «${role.name}».`);
     }
   } else {
-    console.warn(`[${guild.name}] SUPPORT_ROLE_ID не задан — тикеты будут видеть только участники с правом «Администратор».`);
+    console.warn(`[${guild.name}] SUPPORT_ROLE_ID не задан — используйте права «Управлять ветками» в канале поддержки.`);
   }
   if (STAFF_ROLE_ID) {
     const staffRole = await guild.roles.fetch(STAFF_ROLE_ID).catch(() => null);
@@ -899,10 +902,7 @@ async function checkTicketSetup(guild) {
       console.error(`[${guild.name}] STAFF_ROLE_ID (${STAFF_ROLE_ID}) не найден — пинг администрации при эскалации не сработает.`);
     }
   }
-  if (TICKET_CATEGORY_ID) {
-    const category = await guild.channels.fetch(TICKET_CATEGORY_ID).catch(() => null);
-    if (!category) console.error(`[${guild.name}] Категория ${TICKET_CATEGORY_ID} не найдена — тикеты создадутся без категории.`);
-  }
+
 }
 
 async function setupGuild(guild) {
@@ -979,6 +979,11 @@ async function handleServerStatus(i) {
 }
 
 async function handleSetupSupport(i) {
+  const issue = supportChannelIssue(i.channel, i.guild);
+  if (issue) {
+    await i.reply({ content: issue, flags: MessageFlags.Ephemeral });
+    return;
+  }
   await i.deferReply({ flags: MessageFlags.Ephemeral });
   const result = await publishSupportPanel(i.channel, client, {
     color: BRAND_COLOR,
@@ -1002,106 +1007,41 @@ async function handleSupportFaq(i) {
     return;
   }
   const answer = Object.hasOwn(supportFaq, topic) ? supportFaq[topic].answer : null;
-  await i.reply({ content: answer || 'Выбери вопрос ещё раз.', flags: MessageFlags.Ephemeral });
-}
-
-function buildPrivateOverwrites(guild, authorId) {
-  const staffAllow = [
-    PermissionFlagsBits.ViewChannel,
-    PermissionFlagsBits.SendMessages,
-    PermissionFlagsBits.ReadMessageHistory,
-    PermissionFlagsBits.AttachFiles,
-    PermissionFlagsBits.EmbedLinks,
-    PermissionFlagsBits.ManageMessages,
-  ];
-  const overwrites = [
-    { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
-    {
-      id: authorId,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-        PermissionFlagsBits.AttachFiles,
-        PermissionFlagsBits.EmbedLinks,
-      ],
-    },
-    {
-      id: client.user.id,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-        PermissionFlagsBits.AttachFiles,
-        PermissionFlagsBits.EmbedLinks,
-        PermissionFlagsBits.ManageChannels,
-        PermissionFlagsBits.ManageMessages,
-      ],
-    },
-  ];
-  for (const roleId of new Set([SUPPORT_ROLE_ID, STAFF_ROLE_ID])) {
-    if (roleId) overwrites.push({ id: roleId, allow: staffAllow });
-  }
-  return overwrites;
+  const panel = new ContainerBuilder().setAccentColor(BRAND_COLOR).addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(answer ? `### ${supportFaq[topic].label}\n${answer}` : 'Выбери вопрос ещё раз.'),
+  );
+  await i.reply({ components: [panel], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
 }
 
 async function handleTicketCreate(i, topicValue) {
   await i.deferReply({ flags: MessageFlags.Ephemeral });
   const topic = TICKET_TOPICS.find((t) => t.value === topicValue) || TICKET_TOPICS.at(-1);
-
-  let channels;
-  try {
-    channels = await i.guild.channels.fetch();
-  } catch {
-    channels = i.guild.channels.cache;
-  }
-  const existing = channels.find((c) => (c.topic || '').startsWith(`ticket:${i.user.id}`));
-  if (existing) {
-    await i.editReply({ content: `У вас уже есть открытый тикет: ${existing}` });
+  const meta = { kind: 'ticket', userId: i.user.id, value: topic.value };
+  const displayName = i.user.username.slice(0, 20);
+  const { existing, thread, error } = await openAppealThread(
+    i, meta, `${topic.slug}-${displayName}`, ticketWelcomePanel(`<@${i.user.id}>`, topic, appealCloseId(meta)),
+  );
+  if (error || existing) {
+    await i.editReply({ content: error || `У вас уже есть открытый тикет: ${existing}` });
     return;
   }
-
-  const userName = i.user.username.toLowerCase().replace(/[^a-z0-9а-яё_-]/g, '').slice(0, 20) || i.user.id.slice(-6);
-  const overwrites = buildPrivateOverwrites(i.guild, i.user.id);
-
-  let channel;
-  try {
-    channel = await i.guild.channels.create({
-      name: `ticket-${topic.slug}-${userName}`.slice(0, 100),
-      type: ChannelType.GuildText,
-      topic: `ticket:${i.user.id}|${topic.value}|${topic.label}`,
-      parent: TICKET_CATEGORY_ID || undefined,
-      permissionOverwrites: overwrites,
-    });
-  } catch (err) {
-    if (err.code === 50013 || err.code === '50013') {
-      await i.editReply({
-        content:
-          'Не хватает прав на создание канала. Пригласите бота заново с правом «Управление каналами» (Discord Developer Portal → OAuth2 → URL Generator → bot → Manage Channels).',
-      });
-    } else {
-      throw err;
-    }
-    return;
+  await i.editReply({ content: `Тикет создан: ${thread} — опишите вопрос в этой ветке.` });
+  if (STAFF_ROLE_ID) {
+    await thread.send({
+      content: `<@&${STAFF_ROLE_ID}> — открыт тикет «${topic.label}».`,
+      allowedMentions: { roles: [STAFF_ROLE_ID] },
+    }).catch((err) => console.warn(`[Поддержка] Не удалось уведомить модераторов: ${err.message}`));
   }
-
-  await channel.send({ components: [ticketWelcomePanel(i.member, topic)], flags: MessageFlags.IsComponentsV2 });
-  console.log(`[${i.guild.name}] Тикет создан: ${channel.name} (${i.user.tag})`);
-  await i.editReply({ content: `Тикет создан: ${channel} — опишите вашу проблему в этом канале.` });
-}
-
-function parseTicketChannel(i) {
-  return parseChannelTopic(i.channel?.topic);
 }
 
 async function handleTicketClose(i) {
-  const meta = parseTicketChannel(i);
+  const meta = await getAppeal(i.channel);
   if (!meta) {
     await i.reply({ content: 'Это не тикет-канал.', flags: MessageFlags.Ephemeral });
     return;
   }
   const isOwner = i.user.id === meta.userId;
-  if (!isOwner && !isStaffMember(i.member)) {
+  if (!isOwner && !isStaffMember(i)) {
     await i.reply({ content: 'Закрыть тикет может только его автор или администрация.', flags: MessageFlags.Ephemeral });
     return;
   }
@@ -1118,6 +1058,11 @@ async function handleTicketClose(i) {
 }
 
 async function handleTicketCloseConfirm(i) {
+  const meta = await getAppeal(i.channel);
+  if (!meta || (i.user.id !== meta.userId && !isStaffMember(i))) {
+    await i.reply({ content: 'Закрыть обращение может только его автор или администрация.', flags: MessageFlags.Ephemeral });
+    return;
+  }
   await i.update({ content: 'Закрываю тикет…', components: [] });
   await i.channel.send({ components: [ticketClosedPanel(10)], flags: MessageFlags.IsComponentsV2 });
   for (const map of [acknowledgedTickets, humanTakeover]) map.delete(i.channelId);
@@ -1130,21 +1075,22 @@ async function handleTicketCloseConfirm(i) {
   scheduleChannelClose(i.channel, 10_000);
 }
 
-function isStaffMember(member) {
+function isStaffMember({ member, channel, memberPermissions }) {
   return (
-    member.permissions.has(PermissionFlagsBits.ManageGuild) ||
-    Boolean(SUPPORT_ROLE_ID && member.roles.cache.has(SUPPORT_ROLE_ID)) ||
-    Boolean(STAFF_ROLE_ID && member.roles.cache.has(STAFF_ROLE_ID))
+    memberPermissions?.has(PermissionFlagsBits.ManageGuild) ||
+    (channel.isThread() && memberPermissions?.has(PermissionFlagsBits.ManageThreads)) ||
+    Boolean(SUPPORT_ROLE_ID && member?.roles?.cache?.has(SUPPORT_ROLE_ID)) ||
+    Boolean(STAFF_ROLE_ID && member?.roles?.cache?.has(STAFF_ROLE_ID))
   );
 }
 
 async function handleAIOff(i) {
-  const meta = parseTicketTopic(i.channel?.topic);
+  const meta = await getAppeal(i.channel);
   if (!meta) {
     await i.reply({ content: 'Эта команда работает только внутри тикета.', flags: MessageFlags.Ephemeral });
     return;
   }
-  if (!isStaffMember(i.member)) {
+  if (!isStaffMember(i)) {
     await i.reply({ content: 'Команда доступна только администрации.', flags: MessageFlags.Ephemeral });
     return;
   }
@@ -1174,7 +1120,7 @@ function complaintNick(meta) {
 }
 
 function sanitizeGameName(name) {
-  return String(name || '').replace(/\|/g, '/').trim().slice(0, 100);
+  return String(name || '').replace(/\|/g, '/').replace(/[\r\n]+/g, ' ').trim().slice(0, 100);
 }
 
 function exactGamePlayerByNick(nick) {
@@ -1221,15 +1167,20 @@ async function applyResolvedTarget(channel, meta, resolved) {
   }
   const name = sanitizeGameName(resolved.name) || sanitizeGameName(known.name) || id;
   const display = `${name} · ${id}`;
+  const updated = { ...meta, key: id, display };
   try {
-    await channel.setTopic(`complaint:${meta.userId}|${id}|${display}`, 'Жалоба: личность нарушителя уточнена');
+    if (channel.isThread()) {
+      await updateThreadAppeal(channel, updated, complaintWelcomePanel(`<@${meta.userId}>`, display, appealCloseId(updated)));
+    } else {
+      await channel.setTopic(`complaint:${meta.userId}|${id}|${display}`, 'Жалоба: личность нарушителя уточнена');
+    }
   } catch (err) {
-    console.error(`[AI:жалобы] ${channel.name}: не удалось обновить тему канала: ${err.message}`);
+    console.error(`[AI:жалобы] ${channel.name}: не удалось обновить данные жалобы: ${err.message}`);
     return meta;
   }
   await channel.send(`-# ✅ Личность нарушителя уточнена: **${name}** · \`${id}\``).catch(() => {});
   console.log(`[AI:жалобы] ${channel.name}: цель жалобы уточнена — ${display}`);
-  return { kind: 'complaint', userId: meta.userId, key: id, display };
+  return updated;
 }
 
 async function tryAutoResolveComplaint(channel, meta) {
@@ -1307,8 +1258,14 @@ function buildComplaintSystemPrompt(meta, candidates = []) {
 
 async function countActiveComplaints(guild, key) {
   if (!key) return 1;
-  const channels = await guild.channels.fetch().catch(() => guild.channels.cache);
-  let n = 0;
+  const [channels, threadCount] = await Promise.all([
+    guild.channels.fetch().catch(() => guild.channels.cache),
+    countThreadComplaints(guild, key).catch((err) => {
+      console.warn(`[AI:жалобы] Не удалось подсчитать жалобы в ветках: ${err.message}`);
+      return 0;
+    }),
+  ]);
+  let n = threadCount;
   for (const c of channels.values()) {
     const meta = parseComplaintTopic(c.topic);
     if (meta && meta.key === key) n++;
@@ -1400,7 +1357,7 @@ async function runComplaintTriage(channel, metaArg) {
   let meta = metaArg;
   try {
     if (humanTakeover.has(channel.id)) return;
-    const fresh = parseChannelTopic(channel.topic);
+    const fresh = await getAppeal(channel);
     if (fresh && fresh.kind === 'complaint') meta = fresh;
     meta = await tryAutoResolveComplaint(channel, meta);
     const history = await buildHistory(channel, meta.userId);
@@ -1470,40 +1427,28 @@ async function handleSetupComplaintsLog(i) {
 
 async function handleComplaintOpen(i) {
   const modal = new ModalBuilder().setCustomId('complaint_modal').setTitle('Жалоба на игрока');
-  modal.addComponents(
-    new ActionRowBuilder().addComponents(
-      new TextInputBuilder()
-        .setCustomId('target_nick')
-        .setLabel('Ник игрока')
-        .setStyle(TextInputStyle.Short)
-        .setRequired(true)
-        .setMaxLength(100)
-        .setPlaceholder('Например: RustPlayer228')
-    ),
-    new ActionRowBuilder().addComponents(
-      new TextInputBuilder()
-        .setCustomId('target_steam')
-        .setLabel('Steam ID (SteamID64), если известен')
-        .setStyle(TextInputStyle.Short)
-        .setRequired(false)
-        .setMaxLength(100)
-        .setPlaceholder('76561198…')
-    ),
-    new ActionRowBuilder().addComponents(
-      new TextInputBuilder()
-        .setCustomId('description')
-        .setLabel('Что случилось?')
-        .setStyle(TextInputStyle.Paragraph)
-        .setRequired(true)
-        .setMaxLength(1000)
-        .setPlaceholder('Опишите нарушение: когда, где и что произошло')
-    )
+  modal.addLabelComponents(
+    new LabelBuilder()
+      .setLabel('Ник нарушителя')
+      .setTextInputComponent(new TextInputBuilder()
+        .setCustomId('target_nick').setStyle(TextInputStyle.Short)
+        .setRequired(true).setMaxLength(100).setPlaceholder('Например: RustPlayer228')),
+    new LabelBuilder()
+      .setLabel('Steam ID нарушителя (если известен)')
+      .setTextInputComponent(new TextInputBuilder()
+        .setCustomId('target_steam').setStyle(TextInputStyle.Short)
+        .setRequired(false).setMaxLength(100).setPlaceholder('76561198…')),
+    new LabelBuilder()
+      .setLabel('Что случилось?')
+      .setTextInputComponent(new TextInputBuilder()
+        .setCustomId('description').setStyle(TextInputStyle.Paragraph)
+        .setRequired(true).setMaxLength(1000).setPlaceholder('Опишите нарушение: когда, где и что произошло')),
   );
   await i.showModal(modal);
 }
 
 async function handleComplaintModalSubmit(i) {
-  const nick = (i.fields.getTextInputValue('target_nick') || '').trim().replace(/\|/g, '/').slice(0, 100);
+  const nick = (i.fields.getTextInputValue('target_nick') || '').trim().replace(/\|/g, '/').replace(/[\r\n]+/g, ' ').slice(0, 100);
   const steamRaw = (i.fields.getTextInputValue('target_steam') || '').trim().slice(0, 100);
   const description = (i.fields.getTextInputValue('description') || '').trim().slice(0, 1000);
   if (!nick) {
@@ -1513,53 +1458,22 @@ async function handleComplaintModalSubmit(i) {
 
   await i.deferReply({ flags: MessageFlags.Ephemeral });
 
-  let channels;
-  try {
-    channels = await i.guild.channels.fetch();
-  } catch {
-    channels = i.guild.channels.cache;
-  }
-  const existing = channels.find((c) => (c.topic || '').startsWith(`complaint:${i.user.id}`));
-  if (existing) {
-    await i.editReply({ content: `У вас уже есть открытая жалоба: ${existing}` });
-    return;
-  }
-
   const steamMatch = steamRaw.match(/\d{15,18}/);
   const steamId = steamMatch ? steamMatch[0] : '';
   const key = steamId || nick.toLowerCase();
   const knownPlayer = steamId && gameConnected() ? gameState.players.get(steamId) : null;
   const displayNick = sanitizeGameName(knownPlayer?.name) || nick;
   const display = steamId ? `${displayNick} · ${steamId}` : nick;
-  const cleanNick = nick.toLowerCase().replace(/[^a-z0-9а-яё_-]/g, '').slice(0, 20) || 'игрок';
-
-  let channel;
-  try {
-    channel = await i.guild.channels.create({
-      name: `жалоба-${cleanNick}`.slice(0, 100),
-      type: ChannelType.GuildText,
-      topic: `complaint:${i.user.id}|${key}|${display}`,
-      parent: TICKET_CATEGORY_ID || undefined,
-      permissionOverwrites: buildPrivateOverwrites(i.guild, i.user.id),
-    });
-  } catch (err) {
-    if (err.code === 50013 || err.code === '50013') {
-      await i.editReply({
-        content:
-          'Не хватает прав на создание канала. Пригласите бота заново с правом «Управление каналами» (Discord Developer Portal → OAuth2 → URL Generator → bot → Manage Channels).',
-      });
-    } else {
-      throw err;
-    }
+  let meta = { kind: 'complaint', userId: i.user.id, key, display };
+  const details = [`**Цель жалобы:** ${display}`, `**От кого:** <@${i.user.id}>`, `**Описание:** ${description}`].join('\n');
+  const { existing, thread: channel, error } = await openAppealThread(
+    i, meta, i.user.username.slice(0, 20), complaintWelcomePanel(`<@${i.user.id}>`, display, appealCloseId(meta)), details,
+  );
+  if (error || existing) {
+    await i.editReply({ content: error || `У вас уже есть открытая жалоба: ${existing}` });
     return;
   }
 
-  await channel.send({ components: [complaintWelcomePanel(i.member, display)], flags: MessageFlags.IsComponentsV2 });
-  await channel.send(
-    [`**Цель жалобы:** ${display}`, `**От кого:** ${i.member}`, `**Описание:** ${description}`].join('\n')
-  );
-
-  let meta = { kind: 'complaint', userId: i.user.id, key, display };
   meta = await tryAutoResolveComplaint(channel, meta).catch(() => meta);
   if (!AI_ENABLED) {
     humanTakeover.add(channel.id);
@@ -1572,7 +1486,7 @@ async function handleComplaintModalSubmit(i) {
   }
   console.log(`[${i.guild.name}] Жалоба создана: ${channel.name} (${i.user.tag})`);
   await i.editReply({
-    content: `Жалоба создана: ${channel} — прикрепите доказательства (видео или скриншоты) в этот канал, если они есть.`,
+    content: `Жалоба создана: ${channel} — прикрепите доказательства (видео или скриншоты) в эту ветку, если они есть.`,
   });
 }
 
@@ -1670,7 +1584,7 @@ client.on(Events.InteractionCreate, async (i) => {
       await handleTicketCreate(i, i.values[0]);
     } else if (i.isButton() && i.customId.startsWith('support_ticket:')) {
       await handleTicketCreate(i, i.customId.slice('support_ticket:'.length));
-    } else if (i.isButton() && i.customId === 'ticket_close') {
+    } else if (i.isButton() && (i.customId === 'ticket_close' || i.customId.startsWith('ticket_close:'))) {
       await handleTicketClose(i);
     } else if (i.isButton() && i.customId === 'ticket_close_confirm') {
       await handleTicketCloseConfirm(i);
@@ -1678,7 +1592,7 @@ client.on(Events.InteractionCreate, async (i) => {
       await i.update({ content: 'Закрытие отменено.', components: [] });
     }
   } catch (err) {
-    console.error(`Ошибка взаимодействия (${i.commandName || i.customId}):`, err.message);
+    console.error(`Ошибка взаимодействия (${i.commandName || i.customId}, код ${err.code ?? '—'}):`, err.message);
     const fallback = { content: 'Произошла ошибка. Попробуйте ещё раз или сообщите администрации.' };
     if (i.deferred || i.replied) {
       await i.editReply(fallback).catch(() => {});
@@ -1690,7 +1604,10 @@ client.on(Events.InteractionCreate, async (i) => {
 
 client.on(Events.MessageCreate, async (msg) => {
   if (!msg.inGuild() || msg.author.bot) return;
-  const meta = parseChannelTopic(msg.channel.topic);
+  const meta = await getAppeal(msg.channel).catch((err) => {
+    console.warn(`[Поддержка] Не удалось прочитать данные ветки ${msg.channelId}: ${err.message}`);
+    return null;
+  });
   if (!meta || msg.author.id !== meta.userId) return;
 
   if (closeTimers.has(msg.channelId)) {
@@ -1718,7 +1635,8 @@ client.on(Events.MessageCreate, async (msg) => {
   }
 });
 
-client.on(Events.ChannelDelete, (channel) => {
+function clearAppeal(channel) {
+  forgetAppealThread(channel.id);
   for (const map of [closeTimers, aiTimers, idleCloseTimers]) {
     if (map.has(channel.id)) {
       clearTimeout(map.get(channel.id));
@@ -1728,7 +1646,10 @@ client.on(Events.ChannelDelete, (channel) => {
   aiBusy.delete(channel.id);
   humanTakeover.delete(channel.id);
   acknowledgedTickets.delete(channel.id);
-});
+}
+
+client.on(Events.ChannelDelete, clearAppeal);
+client.on(Events.ThreadDelete, clearAppeal);
 
 startApiServer();
 
