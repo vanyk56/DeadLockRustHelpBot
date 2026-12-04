@@ -76,6 +76,50 @@ export function supportChannelIssue(channel, guild) {
   return threadSetupIssue(channel, guild);
 }
 
+export async function syncSupportRoleAccess(interaction, roleIds) {
+  const { channel, guild, memberPermissions } = interaction;
+  const roles = await guild.roles.fetch();
+  const rights = {
+    ViewChannel: true,
+    ReadMessageHistory: true,
+    SendMessagesInThreads: true,
+    ManageThreads: true,
+  };
+  const flags = Object.keys(rights).map((right) => PermissionFlagsBits[right]);
+  const canEdit = memberPermissions?.has(PermissionFlagsBits.ManageRoles) &&
+    channel.permissionsFor(guild.members.me)?.has(PermissionFlagsBits.ManageRoles);
+  const missing = [];
+  const failed = [];
+  let ready = 0;
+  for (const id of roleIds) {
+    const role = roles.get(id);
+    if (!role || id === guild.id) {
+      missing.push(id);
+      continue;
+    }
+    if (!channel.permissionsFor(role)?.has(flags)) {
+      if (!canEdit) {
+        failed.push(id);
+        continue;
+      }
+      try {
+        await channel.permissionOverwrites.edit(role, rights, { reason: 'Доступ поддержки к приватным тикетам' });
+      } catch (err) {
+        console.warn(`[Поддержка] Не удалось настроить роль ${id}: ${err.message}`);
+        failed.push(id);
+        continue;
+      }
+    }
+    ready++;
+  }
+  return [
+    `Роли с доступом к приватным обращениям в этом канале: ${ready} из ${roleIds.length}.`,
+    missing.length ? `ID отсутствуют или недоступны на этом сервере: ${missing.join(', ')}.` : '',
+    failed.length && !canEdit ? 'Для настройки доступа боту и администратору команды нужно право «Управлять ролями» в этом канале.' : '',
+    failed.length ? `Не удалось настроить роли: ${failed.join(', ')}.` : '',
+  ].filter(Boolean).join('\n');
+}
+
 async function fetchActiveAppealThreads(guild) {
   const { threads } = await guild.channels.fetchActiveThreads(false);
   return [...threads.values()].filter((thread) =>

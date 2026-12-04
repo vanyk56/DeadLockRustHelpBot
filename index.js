@@ -25,12 +25,21 @@ import { publishSupportPanel, supportFaq } from './support-panel.js';
 import { buildTicketForm, readTicketForm, TICKET_FORM_PREFIX } from './ticket-forms.js';
 import {
   appealCloseId, countThreadComplaints, forgetAppealThread, getThreadAppeal,
-  openAppealThread, supportChannelIssue, updateThreadAppeal,
+  openAppealThread, supportChannelIssue, syncSupportRoleAccess, updateThreadAppeal,
 } from './appeal-threads.js';
 
 const TOKEN = process.env.TOKEN?.trim();
 const ROLE_ID = process.env.ROLE_ID?.trim() ?? '1424468163831005316';
-const SUPPORT_ROLE_ID = process.env.SUPPORT_ROLE_ID?.trim() || null;
+const configuredSupportRoles = (process.env.SUPPORT_ROLE_ID ?? '').split(',')
+  .map((id) => id.trim()).filter((id) => /^\d{17,20}$/.test(id));
+const SUPPORT_ROLE_IDS = [...new Set([
+  '1562099772213436446',
+  '1424466632511852654',
+  '1548588658733482004',
+  '1559166190600060978',
+  '1578089996248809604',
+  ...configuredSupportRoles,
+])].filter((id) => id !== ROLE_ID);
 const configuredColor = process.env.BRAND_COLOR?.trim().replace(/^#/, '') || '';
 const BRAND_COLOR = /^[\da-f]{6}$/i.test(configuredColor) ? parseInt(configuredColor, 16) : 0xF446CB;
 const MESSAGE_CONTENT = process.env.ENABLE_MESSAGE_CONTENT === 'true';
@@ -44,7 +53,7 @@ const AI_API_KEY = (AI_USES_RIVER && process.env.RIVER_API_KEY?.trim())
 const AI_MODEL = process.env.AI_MODEL?.trim()
   || (AI_USES_OPENROUTER && (process.env.OPENROUTER_MODEL?.trim() || 'anthropic/claude-haiku-5.5'))
   || 'deepseek-ai/DeepSeek-V4.1-Flash';
-const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID?.trim() || process.env.SUPPORT_ROLE_ID?.trim() || null;
+const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID?.trim() || configuredSupportRoles[0] || null;
 const SERVER_NAME = process.env.SERVER_NAME?.trim() || 'DeadLockRust';
 const SERVER_CONNECT = (process.env.SERVER_CONNECT?.trim() || '').replace(/^connect\s+/i, '');
 const SERVER_SITE = process.env.SERVER_SITE?.trim() || 'https://deadlockrust.ru/';
@@ -849,16 +858,6 @@ async function canManageRole(guild) {
 }
 
 async function checkTicketSetup(guild) {
-  if (SUPPORT_ROLE_ID) {
-    const role = await guild.roles.fetch(SUPPORT_ROLE_ID).catch(() => null);
-    if (!role) {
-      console.error(`[${guild.name}] SUPPORT_ROLE_ID (${SUPPORT_ROLE_ID}) не найден на этом сервере — администрация не увидит тикеты.`);
-    } else {
-      console.log(`[${guild.name}] Роль поддержки в тикетах: «${role.name}».`);
-    }
-  } else {
-    console.warn(`[${guild.name}] SUPPORT_ROLE_ID не задан — используйте права «Управлять ветками» в канале поддержки.`);
-  }
   if (STAFF_ROLE_ID) {
     const staffRole = await guild.roles.fetch(STAFF_ROLE_ID).catch(() => null);
     if (!staffRole) {
@@ -960,7 +959,11 @@ async function handleSetupSupport(i) {
   const action = result.updated ? 'Панель поддержки обновлена.' : 'Панель поддержки опубликована.';
   const pin = result.pinned ? '' : ' Проверьте право бота «Закреплять сообщения».';
   const emoji = result.customEmojis < 5 ? ' Часть кнопок использует обычные эмодзи.' : '';
-  await i.editReply({ content: action + pin + emoji });
+  const access = await syncSupportRoleAccess(i, SUPPORT_ROLE_IDS).catch((err) => {
+    console.error(`[Поддержка] Не удалось проверить права ролей: ${err.message}`);
+    return 'Не удалось проверить права ролей поддержки.';
+  });
+  await i.editReply({ content: [action + pin + emoji, access].join('\n') });
 }
 
 async function handleSupportFaq(i) {
@@ -1064,7 +1067,7 @@ function isStaffMember({ member, channel, memberPermissions }) {
   return (
     memberPermissions?.has(PermissionFlagsBits.ManageGuild) ||
     (channel.isThread() && memberPermissions?.has(PermissionFlagsBits.ManageThreads)) ||
-    Boolean(SUPPORT_ROLE_ID && member?.roles?.cache?.has(SUPPORT_ROLE_ID)) ||
+    SUPPORT_ROLE_IDS.some((id) => id !== channel.guildId && member?.roles?.cache?.has(id)) ||
     Boolean(STAFF_ROLE_ID && member?.roles?.cache?.has(STAFF_ROLE_ID))
   );
 }
