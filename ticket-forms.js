@@ -1,4 +1,7 @@
-import { escapeMarkdown, LabelBuilder, ModalBuilder, TextInputBuilder, TextInputStyle } from 'discord.js';
+import {
+  ContainerBuilder, escapeMarkdown, LabelBuilder, ModalBuilder, SeparatorBuilder, SeparatorSpacingSize,
+  TextDisplayBuilder, TextInputBuilder, TextInputStyle,
+} from 'discord.js';
 import { parseSteamInput } from './steam-check.js';
 
 export const TICKET_FORM_PREFIX = 'support_ticket_form:';
@@ -84,7 +87,22 @@ export function readTicketForm(topic, fields) {
     const error = field.validate?.(answer);
     if (error) return { error };
     answers[field.id] = answer;
-    rows.push(`**${field.label}**\n${escapeMarkdown(answer)}`);
+    rows.push({ label: field.label, answer: escapeMarkdown(answer), multiline: Boolean(field.multiline) });
   }
-  return { details: [`### ${form.title}`, ...rows].join('\n\n'), steam: parseSteamInput(answers.steam_id), reportedHours: answers.rust_hours };
+  return { title: form.title, rows, steam: parseSteamInput(answers.steam_id), reportedHours: answers.rust_hours };
+}
+
+export function buildTicketSubmission({ title, rows }, steam, color) {
+  const text = (content) => new TextDisplayBuilder().setContent(content);
+  const separator = () => new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small);
+  const fields = rows.filter((row) => !row.multiline).map(({ label, answer }) => `**${label}** · ${answer}`);
+  const longAnswers = rows.filter((row) => row.multiline).map(({ label, answer }) => `### ${label}\n${answer}`);
+  const card = new ContainerBuilder().setAccentColor(color)
+    .addTextDisplayComponents(text(`## ${title}`))
+    .addSeparatorComponents(separator())
+    .addTextDisplayComponents(text(fields.join('\n')));
+  if (longAnswers.length) {
+    card.addSeparatorComponents(separator()).addTextDisplayComponents(...longAnswers.map(text));
+  }
+  return card.addSeparatorComponents(separator()).addTextDisplayComponents(text(steam));
 }

@@ -22,11 +22,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import 'dotenv/config';
 import { publishSupportPanel, supportFaq } from './support-panel.js';
-import { buildTicketForm, hasMeaningfulText, readTicketForm, TICKET_FORM_PREFIX } from './ticket-forms.js';
+import { buildTicketForm, buildTicketSubmission, hasMeaningfulText, readTicketForm, TICKET_FORM_PREFIX } from './ticket-forms.js';
 import { checkSteamAccount, describeSteamCheck, parseSteamInput, steamCheckError } from './steam-check.js';
 import {
-  appealCloseId, countThreadComplaints, forgetAppealThread, getThreadAppeal,
-  openAppealThread, supportChannelIssue, syncSupportRoleAccess, updateThreadAppeal,
+  appealCloseId, countThreadComplaints, forgetAppealThread, getThreadAppeal, hasSupportRole,
+  openAppealThread, removeFormerReviewer, supportChannelIssue, syncActiveAppealMembers, syncSupportRoleAccess, updateThreadAppeal,
 } from './appeal-threads.js';
 
 const TOKEN = process.env.TOKEN?.trim();
@@ -93,7 +93,7 @@ const intents = [
   GatewayIntentBits.Guilds,
   GatewayIntentBits.GuildMessages,
 ];
-if (ROLE_ID) intents.push(GatewayIntentBits.GuildMembers);
+if (ROLE_ID || SUPPORT_ROLE_IDS.length) intents.push(GatewayIntentBits.GuildMembers);
 if (MESSAGE_CONTENT) intents.push(GatewayIntentBits.MessageContent);
 
 const client = new Client({ intents });
@@ -938,6 +938,12 @@ client.on(Events.GuildMemberAdd, async (member) => {
   }
 });
 
+client.on(Events.GuildMemberUpdate, (previous, member) => {
+  if (!hasSupportRole(previous, SUPPORT_ROLE_IDS) || hasSupportRole(member, SUPPORT_ROLE_IDS)) return;
+  removeFormerReviewer(member)
+    .catch((err) => console.warn(`[Поддержка] Не удалось обновить доступ сотрудника: ${err.message}`));
+});
+
 async function handleServerStatus(i) {
   await i.reply({ components: [serverPanel()], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
 }
@@ -965,7 +971,13 @@ async function handleSetupSupport(i) {
     console.error(`[Поддержка] Не удалось проверить права ролей: ${err.message}`);
     return 'Не удалось проверить права ролей поддержки.';
   });
-  await i.editReply({ content: [action + pin + emoji, access].join('\n') });
+  const membership = await i.channel.fetch()
+    .then((channel) => syncActiveAppealMembers(channel, SUPPORT_ROLE_IDS))
+    .catch((err) => {
+      console.warn(`[Поддержка] Не удалось обновить участников веток: ${err.message}`);
+      return 'Не удалось обновить участников открытых веток.';
+    });
+  await i.editReply({ content: [action + pin + emoji, access, membership].join('\n') });
 }
 
 async function handleSupportFaq(i) {
@@ -992,7 +1004,8 @@ async function handleTicketOpen(i, topicValue) {
 
 async function handleTicketFormSubmit(i) {
   const topic = i.customId.slice(TICKET_FORM_PREFIX.length);
-  const { details, error, steam, reportedHours } = readTicketForm(topic, i.fields);
+  const form = readTicketForm(topic, i.fields);
+  const { error, steam, reportedHours } = form;
   if (error) {
     await i.reply({ content: error, flags: MessageFlags.Ephemeral });
     return;
@@ -1004,7 +1017,8 @@ async function handleTicketFormSubmit(i) {
     await i.editReply({ content: issue });
     return;
   }
-  await handleTicketCreate(i, topic, [details, describeSteamCheck(result, reportedHours)]);
+  const card = buildTicketSubmission(form, describeSteamCheck(result, reportedHours), BRAND_COLOR);
+  await handleTicketCreate(i, topic, card);
 }
 
 async function handleTicketCreate(i, topicValue, details) {
@@ -1014,7 +1028,7 @@ async function handleTicketCreate(i, topicValue, details) {
   const displayName = i.user.username.slice(0, 20);
   const { existing, thread, error } = await openAppealThread(
     i, meta, `${topic.slug}-${displayName}`,
-    ticketWelcomePanel(`<@${i.user.id}>`, topic, appealCloseId(meta), meta.submittedForm), details,
+    ticketWelcomePanel(`<@${i.user.id}>`, topic, appealCloseId(meta), meta.submittedForm), details, SUPPORT_ROLE_IDS,
   );
   if (error || existing) {
     await i.editReply({ content: error || `У вас уже есть открытый тикет: ${existing}` });
@@ -1478,7 +1492,7 @@ async function handleComplaintModalSubmit(i) {
   const details = [`**Цель жалобы:** ${display}`, `**От кого:** <@${i.user.id}>`, `**Описание:** ${description}`, steamNote]
     .filter(Boolean).join('\n');
   const { existing, thread: channel, error } = await openAppealThread(
-    i, meta, i.user.username.slice(0, 20), complaintWelcomePanel(`<@${i.user.id}>`, display, appealCloseId(meta)), details,
+    i, meta, i.user.username.slice(0, 20), complaintWelcomePanel(`<@${i.user.id}>`, display, appealCloseId(meta)), details, SUPPORT_ROLE_IDS,
   );
   if (error || existing) {
     await i.editReply({ content: error || `У вас уже есть открытая жалоба: ${existing}` });

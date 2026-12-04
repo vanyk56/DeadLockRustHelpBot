@@ -127,6 +127,71 @@ async function fetchActiveAppealThreads(guild) {
     /^(?:тикет|жалоба)-/.test(thread.name));
 }
 
+export function hasSupportRole(member, roleIds) {
+  return Boolean(member?.user && !member.user.bot) && roleIds.some((id) => id !== member.guild.id && member.roles.cache.has(id));
+}
+
+async function fetchSupportMembers(guild, roleIds) {
+  const members = await guild.members.fetch({ time: 10_000 });
+  return [...members.values()].filter((member) => hasSupportRole(member, roleIds));
+}
+
+async function addReviewers(thread, parent, members, roleIds, alreadyJoined) {
+  let added = 0;
+  let failed = 0;
+  for (const candidate of members) {
+    const member = thread.guild.members.cache.get(candidate.id);
+    if (!member || alreadyJoined.has(member.id) || !hasSupportRole(member, roleIds) ||
+      !parent.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel)) continue;
+    try {
+      await thread.members.add(member.id);
+      if (hasSupportRole(thread.guild.members.cache.get(member.id), roleIds)) {
+        added++;
+      } else {
+        await thread.members.remove(member.id);
+      }
+    } catch (error) {
+      failed++;
+      console.warn(`[Поддержка] Не удалось добавить сотрудника в ветку ${thread.id}: ${error.message}`);
+    }
+  }
+  return { added, failed };
+}
+
+export async function syncActiveAppealMembers(channel, roleIds) {
+  const threads = (await fetchActiveAppealThreads(channel.guild)).filter((thread) => thread.parentId === channel.id);
+  if (!threads.length) return 'Открытых веток для обновления состава нет.';
+  const members = await fetchSupportMembers(channel.guild, roleIds);
+  let added = 0;
+  let failed = 0;
+  for (const thread of threads) {
+    if (!await getThreadAppeal(thread)) continue;
+    try {
+      const current = await thread.members.fetch({ cache: false });
+      const result = await addReviewers(thread, channel, members, roleIds, current);
+      added += result.added;
+      failed += result.failed;
+    } catch (error) {
+      failed++;
+      console.warn(`[Поддержка] Не удалось обновить состав ветки ${thread.id}: ${error.message}`);
+    }
+  }
+  return `Добавлений сотрудников в открытые ветки: ${added}.${failed ? ` Ошибок: ${failed}.` : ''}`;
+}
+
+export async function removeFormerReviewer(member) {
+  const threads = await fetchActiveAppealThreads(member.guild);
+  for (const thread of threads) {
+    const meta = await getThreadAppeal(thread);
+    if (!meta || meta.userId === member.id) continue;
+    await thread.members.remove(member.id).catch((error) => {
+      if (Number(error.code) !== 10007) {
+        console.warn(`[Поддержка] Не удалось убрать сотрудника из ветки ${thread.id}: ${error.message}`);
+      }
+    });
+  }
+}
+
 export async function countThreadComplaints(guild, key) {
   const threads = (await fetchActiveAppealThreads(guild)).filter((thread) => thread.name.startsWith('жалоба-'));
   let count = 0;
@@ -137,7 +202,7 @@ export async function countThreadComplaints(guild, key) {
   return count;
 }
 
-export async function openAppealThread(interaction, meta, title, panel, details) {
+export async function openAppealThread(interaction, meta, title, panel, details, roleIds) {
   const { channel, guild, user } = interaction;
   const prefix = meta.kind === 'ticket' ? 'тикет-' : 'жалоба-';
   const marker = `-${user.id}`;
@@ -166,11 +231,17 @@ export async function openAppealThread(interaction, meta, title, panel, details)
       allowedMentions: { parse: [] },
     });
     await message.pin();
-    for (const content of [details].flat().filter(Boolean)) {
-      await thread.send({ content, allowedMentions: { parse: [] } });
+    if (details) {
+      const payload = typeof details === 'string'
+        ? { content: details }
+        : { components: [details], flags: MessageFlags.IsComponentsV2 };
+      await thread.send({ ...payload, allowedMentions: { parse: [] } });
     }
     await thread.members.add(user.id);
     threadMetadata.set(thread.id, { message, meta });
+    fetchSupportMembers(guild, roleIds)
+      .then((members) => addReviewers(thread, channel, members, roleIds, new Set([user.id])))
+      .catch((error) => console.warn(`[Поддержка] Не удалось пригласить сотрудников: ${error.message}`));
     return { thread };
   } catch (error) {
     if (thread) await thread.delete('Не удалось открыть обращение').catch(() => {});
