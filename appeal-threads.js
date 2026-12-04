@@ -166,7 +166,9 @@ export async function openAppealThread(interaction, meta, title, panel, details)
       allowedMentions: { parse: [] },
     });
     await message.pin();
-    if (details) await thread.send({ content: details, allowedMentions: { parse: [] } });
+    for (const content of [details].flat().filter(Boolean)) {
+      await thread.send({ content, allowedMentions: { parse: [] } });
+    }
     await thread.members.add(user.id);
     threadMetadata.set(thread.id, { message, meta });
     return { thread };

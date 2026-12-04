@@ -22,13 +22,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import 'dotenv/config';
 import { publishSupportPanel, supportFaq } from './support-panel.js';
-import { buildTicketForm, readTicketForm, TICKET_FORM_PREFIX } from './ticket-forms.js';
+import { buildTicketForm, hasMeaningfulText, readTicketForm, TICKET_FORM_PREFIX } from './ticket-forms.js';
+import { checkSteamAccount, describeSteamCheck, parseSteamInput, steamCheckError } from './steam-check.js';
 import {
   appealCloseId, countThreadComplaints, forgetAppealThread, getThreadAppeal,
   openAppealThread, supportChannelIssue, syncSupportRoleAccess, updateThreadAppeal,
 } from './appeal-threads.js';
 
 const TOKEN = process.env.TOKEN?.trim();
+const STEAM_API_KEY = process.env.STEAM_API_KEY?.trim();
 const ROLE_ID = process.env.ROLE_ID?.trim() ?? '1424468163831005316';
 const configuredSupportRoles = (process.env.SUPPORT_ROLE_ID ?? '').split(',')
   .map((id) => id.trim()).filter((id) => /^\d{17,20}$/.test(id));
@@ -990,16 +992,23 @@ async function handleTicketOpen(i, topicValue) {
 
 async function handleTicketFormSubmit(i) {
   const topic = i.customId.slice(TICKET_FORM_PREFIX.length);
-  const { details, error } = readTicketForm(topic, i.fields);
+  const { details, error, steam, reportedHours } = readTicketForm(topic, i.fields);
   if (error) {
     await i.reply({ content: error, flags: MessageFlags.Ephemeral });
     return;
   }
-  await handleTicketCreate(i, topic, details);
+  await i.deferReply({ flags: MessageFlags.Ephemeral });
+  const result = await checkSteamAccount(steam, STEAM_API_KEY);
+  const issue = steamCheckError(result);
+  if (issue) {
+    await i.editReply({ content: issue });
+    return;
+  }
+  await handleTicketCreate(i, topic, [details, describeSteamCheck(result, reportedHours)]);
 }
 
 async function handleTicketCreate(i, topicValue, details) {
-  await i.deferReply({ flags: MessageFlags.Ephemeral });
+  if (!i.deferred) await i.deferReply({ flags: MessageFlags.Ephemeral });
   const topic = TICKET_TOPICS.find((t) => t.value === topicValue) || TICKET_TOPICS.at(-1);
   const meta = { kind: 'ticket', userId: i.user.id, value: topic.value, submittedForm: Boolean(details) };
   const displayName = i.user.username.slice(0, 20);
@@ -1422,15 +1431,15 @@ async function handleComplaintOpen(i) {
         .setCustomId('target_nick').setStyle(TextInputStyle.Short)
         .setRequired(true).setMaxLength(100).setPlaceholder('Например: RustPlayer228')),
     new LabelBuilder()
-      .setLabel('Steam ID нарушителя (если известен)')
+      .setLabel('SteamID64 или ссылка (необязательно)')
       .setTextInputComponent(new TextInputBuilder()
         .setCustomId('target_steam').setStyle(TextInputStyle.Short)
-        .setRequired(false).setMaxLength(100).setPlaceholder('76561198…')),
+        .setRequired(false).setMaxLength(100).setPlaceholder('Вставьте ссылку на профиль нарушителя или SteamID64')),
     new LabelBuilder()
       .setLabel('Что случилось?')
       .setTextInputComponent(new TextInputBuilder()
         .setCustomId('description').setStyle(TextInputStyle.Paragraph)
-        .setRequired(true).setMaxLength(1000).setPlaceholder('Опишите нарушение: когда, где и что произошло')),
+        .setRequired(true).setMaxLength(1000).setPlaceholder('Например: вчера около 19:00 у АЗС игрок оскорблял меня в голосовом чате')),
   );
   await i.showModal(modal);
 }
@@ -1439,21 +1448,35 @@ async function handleComplaintModalSubmit(i) {
   const nick = (i.fields.getTextInputValue('target_nick') || '').trim().replace(/\|/g, '/').replace(/[\r\n]+/g, ' ').slice(0, 100);
   const steamRaw = (i.fields.getTextInputValue('target_steam') || '').trim().slice(0, 100);
   const description = (i.fields.getTextInputValue('description') || '').trim().slice(0, 1000);
-  if (!nick) {
-    await i.reply({ content: 'Укажите ник игрока.', flags: MessageFlags.Ephemeral });
+  const parsedSteam = steamRaw ? parseSteamInput(steamRaw) : null;
+  let validationError;
+  if (!hasMeaningfulText(nick)) validationError = 'Укажите ник игрока. Например: FrostHunter.';
+  else if (!hasMeaningfulText(description, 10)) validationError = 'Опишите словами, что произошло, где и когда.';
+  else if (steamRaw && !parsedSteam) validationError = 'Укажите SteamID64 или ссылку на профиль Steam. Если профиль неизвестен, оставьте поле пустым.';
+  if (validationError) {
+    await i.reply({ content: validationError, flags: MessageFlags.Ephemeral });
     return;
   }
 
   await i.deferReply({ flags: MessageFlags.Ephemeral });
 
-  const steamMatch = steamRaw.match(/\d{15,18}/);
-  const steamId = steamMatch ? steamMatch[0] : '';
+  const steamResult = parsedSteam ? await checkSteamAccount(parsedSteam, STEAM_API_KEY, fetch, { full: false }) : null;
+  const issue = steamResult && steamCheckError(steamResult);
+  if (issue) {
+    await i.editReply({ content: issue });
+    return;
+  }
+  const steamId = steamResult?.id || '';
   const key = steamId || nick.toLowerCase();
   const knownPlayer = steamId && gameConnected() ? gameState.players.get(steamId) : null;
   const displayNick = sanitizeGameName(knownPlayer?.name) || nick;
   const display = steamId ? `${displayNick} · ${steamId}` : nick;
   let meta = { kind: 'complaint', userId: i.user.id, key, display };
-  const details = [`**Цель жалобы:** ${display}`, `**От кого:** <@${i.user.id}>`, `**Описание:** ${description}`].join('\n');
+  const steamNote = steamResult && (steamResult.status === 'found'
+    ? 'Steam подтвердил, что указанный профиль существует.'
+    : 'Steam-профиль требует ручной проверки.');
+  const details = [`**Цель жалобы:** ${display}`, `**От кого:** <@${i.user.id}>`, `**Описание:** ${description}`, steamNote]
+    .filter(Boolean).join('\n');
   const { existing, thread: channel, error } = await openAppealThread(
     i, meta, i.user.username.slice(0, 20), complaintWelcomePanel(`<@${i.user.id}>`, display, appealCloseId(meta)), details,
   );
