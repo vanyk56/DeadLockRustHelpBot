@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 const artworkDirectory = new URL('./assets/support/', import.meta.url);
-const bannerName = 'banner.png';
+const bannerName = 'banner.gif';
 const bannerPath = fileURLToPath(new URL(bannerName, artworkDirectory));
 const icons = {
   report: '🛡️',
