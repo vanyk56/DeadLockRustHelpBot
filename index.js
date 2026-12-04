@@ -8,8 +8,6 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ActionRowBuilder,
-  StringSelectMenuBuilder,
-  StringSelectMenuOptionBuilder,
   ContainerBuilder,
   TextDisplayBuilder,
   SeparatorBuilder,
@@ -23,6 +21,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import 'dotenv/config';
+import { publishSupportPanel, supportFaq } from './support-panel.js';
 
 const TOKEN = process.env.TOKEN?.trim();
 const ROLE_ID = process.env.ROLE_ID?.trim() ?? '1424468163831005316';
@@ -69,10 +68,10 @@ if (AI_API_KEY && !MESSAGE_CONTENT) {
 }
 
 const TICKET_TOPICS = [
-  { value: 'question', label: 'Вопрос по серверу', description: 'Вайпы, магазины, игровой процесс', emoji: '❓', slug: 'вопрос' },
-  { value: 'unban', label: 'Разбан / обжалование', description: 'Если вы получили блокировку', emoji: '🔓', slug: 'разбан' },
-  { value: 'staff', label: 'Заявка в Staff', description: 'Хочу помогать развитию сервера', emoji: '📝', slug: 'staff' },
-  { value: 'other', label: 'Другое', description: 'Любой другой вопрос', emoji: '✉️', slug: 'тикет' },
+  { value: 'question', label: 'Вопрос по серверу', slug: 'вопрос' },
+  { value: 'unban', label: 'Разбан / обжалование', slug: 'разбан' },
+  { value: 'staff', label: 'Заявка в Staff', slug: 'staff' },
+  { value: 'other', label: 'Другое', slug: 'тикет' },
 ];
 
 const intents = [
@@ -90,8 +89,13 @@ const COMMANDS = [
     .setDescription('Статус и адрес подключения к игровому серверу')
     .toJSON(),
   new SlashCommandBuilder()
+    .setName('setup-support')
+    .setDescription('Опубликовать или обновить общую панель поддержки')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .toJSON(),
+  new SlashCommandBuilder()
     .setName('setup-tickets')
-    .setDescription('Опубликовать панель тикетов в этом канале и закрепить её')
+    .setDescription('Опубликовать общую панель поддержки')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .toJSON(),
   new SlashCommandBuilder()
@@ -100,7 +104,7 @@ const COMMANDS = [
     .toJSON(),
   new SlashCommandBuilder()
     .setName('setup-complaints')
-    .setDescription('Опубликовать панель жалоб на игроков в этом канале и закрепить её')
+    .setDescription('Опубликовать общую панель поддержки')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .toJSON(),
   new SlashCommandBuilder()
@@ -348,70 +352,6 @@ function serverPanel() {
   return new ContainerBuilder()
     .setAccentColor(BRAND_COLOR)
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.filter(Boolean).join('\n')));
-}
-
-function ticketsPanel() {
-  return new ContainerBuilder()
-    .setAccentColor(BRAND_COLOR)
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(
-        [
-          `# 🎫 Поддержка ${SERVER_NAME}`,
-          `-# ${connectionStatus()} · /server`,
-          '### Написать администрации напрямую',
-          '> Выберите причину обращения — для вас создастся **приватный канал**, в котором вас услышат только вы и администрация.',
-          '',
-          '-# 📩 Один игрок — один открытый тикет · Ответ обычно в течение дня',
-        ].join('\n')
-      )
-    )
-    .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
-    .addActionRowComponents(
-      new ActionRowBuilder().addComponents(
-        new StringSelectMenuBuilder()
-          .setCustomId('ticket_create')
-          .setPlaceholder('📩 Выберите причину обращения…')
-          .addOptions(
-            TICKET_TOPICS.map((t) =>
-              new StringSelectMenuOptionBuilder()
-                .setLabel(t.label)
-                .setValue(t.value)
-                .setDescription(t.description)
-                .setEmoji(t.emoji)
-            )
-          )
-      )
-    );
-}
-
-function complaintsPanel() {
-  return new ContainerBuilder()
-    .setAccentColor(BRAND_COLOR)
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(
-        [
-          `# 🚨 Жалобы на игроков ${SERVER_NAME}`,
-          '### Заметили читера или нарушителя?',
-          '> Опишите нарушение и приложите доказательства — жалоба уйдёт администрации приватно.',
-          '▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬',
-          '- 📹 Приложите **видео или скриншоты**, если они есть — это ускорит рассмотрение',
-          '- 🆔 Укажите **ник игрока** и **Steam ID**, если он известен',
-          '- 🔒 Всё **строго конфиденциально** — игрок не узнает, кто пожаловался',
-          '',
-          '-# Ложные жалобы и обращения «просто узнать информацию» не рассматриваются.',
-        ].join('\n')
-      )
-    )
-    .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
-    .addActionRowComponents(
-      new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId('complaint_open')
-          .setLabel('Подать жалобу')
-          .setEmoji('🚨')
-          .setStyle(ButtonStyle.Danger)
-      )
-    );
 }
 
 function complaintWelcomePanel(member, display) {
@@ -1038,20 +978,31 @@ async function handleServerStatus(i) {
   await i.reply({ components: [serverPanel()], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
 }
 
-async function handleSetupTickets(i) {
+async function handleSetupSupport(i) {
   await i.deferReply({ flags: MessageFlags.Ephemeral });
-  const message = await i.channel.send({ components: [ticketsPanel()], flags: MessageFlags.IsComponentsV2 });
-  let pinned = true;
-  try {
-    await message.pin();
-  } catch {
-    pinned = false;
-  }
-  await i.editReply({
-    content: pinned
-      ? 'Панель тикетов опубликована и закреплена в этом канале.'
-      : 'Панель опубликована, но закрепить не удалось. Проверьте право бота «Закреплять сообщения».',
+  const result = await publishSupportPanel(i.channel, client, {
+    color: BRAND_COLOR,
+    serverName: SERVER_NAME,
+    status: connectionStatus(),
   });
+  if (result.busy) {
+    await i.editReply('Панель уже обновляется. Подождите несколько секунд.');
+    return;
+  }
+  const action = result.updated ? 'Панель поддержки обновлена.' : 'Панель поддержки опубликована.';
+  const pin = result.pinned ? '' : ' Проверьте право бота «Закреплять сообщения».';
+  const emoji = result.customEmojis < 5 ? ' Часть кнопок использует обычные эмодзи.' : '';
+  await i.editReply({ content: action + pin + emoji });
+}
+
+async function handleSupportFaq(i) {
+  const topic = i.values[0];
+  if (topic === 'connect') {
+    await handleServerStatus(i);
+    return;
+  }
+  const answer = Object.hasOwn(supportFaq, topic) ? supportFaq[topic].answer : null;
+  await i.reply({ content: answer || 'Выбери вопрос ещё раз.', flags: MessageFlags.Ephemeral });
 }
 
 function buildPrivateOverwrites(guild, authorId) {
@@ -1094,9 +1045,9 @@ function buildPrivateOverwrites(guild, authorId) {
   return overwrites;
 }
 
-async function handleTicketCreate(i) {
+async function handleTicketCreate(i, topicValue) {
   await i.deferReply({ flags: MessageFlags.Ephemeral });
-  const topic = TICKET_TOPICS.find((t) => t.value === i.values[0]) || TICKET_TOPICS.at(-1);
+  const topic = TICKET_TOPICS.find((t) => t.value === topicValue) || TICKET_TOPICS.at(-1);
 
   let channels;
   try {
@@ -1505,22 +1456,6 @@ async function applyComplaintVerdict(channel, metaArg, verdict) {
   }
 }
 
-async function handleSetupComplaints(i) {
-  await i.deferReply({ flags: MessageFlags.Ephemeral });
-  const message = await i.channel.send({ components: [complaintsPanel()], flags: MessageFlags.IsComponentsV2 });
-  let pinned = true;
-  try {
-    await message.pin();
-  } catch {
-    pinned = false;
-  }
-  await i.editReply({
-    content: pinned
-      ? 'Панель жалоб опубликована и закреплена в этом канале.'
-      : 'Панель опубликована, но закрепить не удалось. Проверьте право бота «Закреплять сообщения».',
-  });
-}
-
 async function handleSetupComplaintsLog(i) {
   complaintLogChannels.set(i.guildId, i.channelId);
   saveState();
@@ -1715,12 +1650,10 @@ client.on(Events.InteractionCreate, async (i) => {
   try {
     if (i.isChatInputCommand() && i.commandName === 'server') {
       await handleServerStatus(i);
-    } else if (i.isChatInputCommand() && i.commandName === 'setup-tickets') {
-      await handleSetupTickets(i);
+    } else if (i.isChatInputCommand() && ['setup-support', 'setup-tickets', 'setup-complaints'].includes(i.commandName)) {
+      await handleSetupSupport(i);
     } else if (i.isChatInputCommand() && i.commandName === 'ai-off') {
       await handleAIOff(i);
-    } else if (i.isChatInputCommand() && i.commandName === 'setup-complaints') {
-      await handleSetupComplaints(i);
     } else if (i.isChatInputCommand() && i.commandName === 'setup-complaints-log') {
       await handleSetupComplaintsLog(i);
     } else if (i.isChatInputCommand() && i.commandName === 'game-reports') {
@@ -1731,8 +1664,12 @@ client.on(Events.InteractionCreate, async (i) => {
       await handleComplaintOpen(i);
     } else if (i.isModalSubmit() && i.customId === 'complaint_modal') {
       await handleComplaintModalSubmit(i);
+    } else if (i.isStringSelectMenu() && i.customId === 'support_faq') {
+      await handleSupportFaq(i);
     } else if (i.isStringSelectMenu() && i.customId === 'ticket_create') {
-      await handleTicketCreate(i);
+      await handleTicketCreate(i, i.values[0]);
+    } else if (i.isButton() && i.customId.startsWith('support_ticket:')) {
+      await handleTicketCreate(i, i.customId.slice('support_ticket:'.length));
     } else if (i.isButton() && i.customId === 'ticket_close') {
       await handleTicketClose(i);
     } else if (i.isButton() && i.customId === 'ticket_close_confirm') {
