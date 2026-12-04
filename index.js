@@ -25,7 +25,7 @@ import path from 'node:path';
 import 'dotenv/config';
 
 const TOKEN = process.env.TOKEN?.trim();
-const ROLE_ID = process.env.ROLE_ID?.trim();
+const ROLE_ID = process.env.ROLE_ID?.trim() ?? '1424468163831005316';
 const SUPPORT_ROLE_ID = process.env.SUPPORT_ROLE_ID?.trim() || null;
 const TICKET_CATEGORY_ID = process.env.TICKET_CATEGORY_ID?.trim() || null;
 const configuredColor = process.env.BRAND_COLOR?.trim().replace(/^#/, '') || '';
