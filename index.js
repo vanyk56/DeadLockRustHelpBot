@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import 'dotenv/config';
 import { publishSupportPanel, supportFaq } from './support-panel.js';
+import { buildTicketForm, readTicketForm, TICKET_FORM_PREFIX } from './ticket-forms.js';
 import {
   appealCloseId, countThreadComplaints, forgetAppealThread, getThreadAppeal,
   openAppealThread, supportChannelIssue, updateThreadAppeal,
@@ -399,61 +400,23 @@ function complaintWelcomePanel(member, display, closeId) {
     );
 }
 
-function ticketWelcomePanel(member, topic, closeId) {
+function ticketWelcomePanel(member, topic, closeId, submittedForm) {
   const lines = [
     `# 🎫 Тикет: ${topic.label}`,
     `> Открыл: ${member}`,
     '▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬',
   ];
 
-  if (topic.value === 'unban') {
-    lines.push(
-      '### 🔓 Обжалование блокировки',
-      '',
-      'Чтобы мы могли рассмотреть обжалование, укажите в сообщении:',
-      '',
-      '🆔 **Ваш Steam ID** *(SteamID64, например 76561198…)*',
-      '⛔ **Причину бана** — как её написал модератор',
-      '📅 **Когда был выдан бан** — хотя бы примерно',
-      '💬 **Ваши пояснения** — почему, по вашему мнению, бан стоит снять',
-      '',
-      '> **Без Steam ID обращение не будет рассмотрено.**',
-      '',
-      '▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬',
-      'Прикрепите скриншоты или видео, если они есть — это ускорит разбирательство.',
-    );
-  } else if (topic.value === 'staff') {
-    lines.push(
-      '### 📝 Заявка в Staff',
-      '',
-      'Заполните анкету честно и развёрнуто — по одной строке на пункт:',
-      '',
-      '💼 **Желаемая должность** — выберите одну:',
-      '- 🗺 **Мапер** — постройки, монументы, проработка карты',
-      '- 🔨 **Модератор** — порядок в игре, читеры, споры',
-      '- 🎫 **Модератор тикетов** — поддержка игроков, быстрые ответы',
-      '- 💻 **Кодер** — плагины, скрипты, серверная часть',
-      '- 🎬 **Медиа** — клипы, обложки, оформление Discord и сервера',
-      '- 📣 **SMM** — продвижение, соцсети, привлечение игроков',
-      '-# Не нашли подходящую? Предложите свою роль — рассмотрим.',
-      '🆔 **Ваш Steam ID** *(SteamID64, например 76561198…)*',
-      '📜 **Ваш опыт** — что вы уже делали, на каких серверах, есть ли работы',
-      '⭐ **Почему именно вы?** — чем вы выделяетесь среди других кандидатов',
-      '🎂 **Ваш возраст**',
-      '⏱ **Сколько времени готовы уделять серверу** — в среднем в день или в неделю',
-      '',
-      '> **Заявки без Steam ID и описания опыта не рассматриваются.**',
-      '',
-      '▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬',
-      'Если у вас есть портфолио, скриншоты работ или ссылки — прикрепите их, это серьёзно повышает шансы.',
-      '-# Ответ по заявке приходит лично в этот тикет. Если отказ — не расстраивайтесь, заявки пересматриваются при расширении штата.',
-    );
+  if (submittedForm) {
+    const attachments = topic.value === 'unban'
+      ? 'Прикрепите скриншоты или видео, если они есть.'
+      : 'Можете приложить портфолио, примеры работ или ссылки.';
+    lines.push('Анкета отправлена администрации. Ответ придёт в эту ветку.', attachments);
   } else {
     lines.push(
       '### Что дальше?',
-      '- Опишите проблему **одним сообщением** — можно прикрепить скриншоты и видео',
-      '- Администрация ответит прямо в этом канале — следите за уведомлениями',
-      '- Этот канал видите **только вы и администрация**'
+      '- Опишите проблему **одним сообщением**. Можно прикрепить скриншоты и видео.',
+      '- Администрация ответит прямо в этой ветке.',
     );
   }
 
@@ -1013,19 +976,41 @@ async function handleSupportFaq(i) {
   await i.reply({ components: [panel], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
 }
 
-async function handleTicketCreate(i, topicValue) {
+async function handleTicketOpen(i, topicValue) {
+  const modal = buildTicketForm(topicValue, i.user.username);
+  if (modal) {
+    await i.showModal(modal);
+    return;
+  }
+  await handleTicketCreate(i, topicValue);
+}
+
+async function handleTicketFormSubmit(i) {
+  const topic = i.customId.slice(TICKET_FORM_PREFIX.length);
+  const { details, error } = readTicketForm(topic, i.fields);
+  if (error) {
+    await i.reply({ content: error, flags: MessageFlags.Ephemeral });
+    return;
+  }
+  await handleTicketCreate(i, topic, details);
+}
+
+async function handleTicketCreate(i, topicValue, details) {
   await i.deferReply({ flags: MessageFlags.Ephemeral });
   const topic = TICKET_TOPICS.find((t) => t.value === topicValue) || TICKET_TOPICS.at(-1);
-  const meta = { kind: 'ticket', userId: i.user.id, value: topic.value };
+  const meta = { kind: 'ticket', userId: i.user.id, value: topic.value, submittedForm: Boolean(details) };
   const displayName = i.user.username.slice(0, 20);
   const { existing, thread, error } = await openAppealThread(
-    i, meta, `${topic.slug}-${displayName}`, ticketWelcomePanel(`<@${i.user.id}>`, topic, appealCloseId(meta)),
+    i, meta, `${topic.slug}-${displayName}`,
+    ticketWelcomePanel(`<@${i.user.id}>`, topic, appealCloseId(meta), meta.submittedForm), details,
   );
   if (error || existing) {
     await i.editReply({ content: error || `У вас уже есть открытый тикет: ${existing}` });
     return;
   }
-  await i.editReply({ content: `Тикет создан: ${thread} — опишите вопрос в этой ветке.` });
+  await i.editReply({ content: details
+    ? `Анкета отправлена администрации: ${thread}`
+    : `Тикет создан: ${thread} — опишите вопрос в этой ветке.` });
   if (STAFF_ROLE_ID) {
     await thread.send({
       content: `<@&${STAFF_ROLE_ID}> — открыт тикет «${topic.label}».`,
@@ -1578,12 +1563,14 @@ client.on(Events.InteractionCreate, async (i) => {
       await handleComplaintOpen(i);
     } else if (i.isModalSubmit() && i.customId === 'complaint_modal') {
       await handleComplaintModalSubmit(i);
+    } else if (i.isModalSubmit() && i.customId.startsWith(TICKET_FORM_PREFIX)) {
+      await handleTicketFormSubmit(i);
     } else if (i.isStringSelectMenu() && i.customId === 'support_faq') {
       await handleSupportFaq(i);
     } else if (i.isStringSelectMenu() && i.customId === 'ticket_create') {
-      await handleTicketCreate(i, i.values[0]);
+      await handleTicketOpen(i, i.values[0]);
     } else if (i.isButton() && i.customId.startsWith('support_ticket:')) {
-      await handleTicketCreate(i, i.customId.slice('support_ticket:'.length));
+      await handleTicketOpen(i, i.customId.slice('support_ticket:'.length));
     } else if (i.isButton() && (i.customId === 'ticket_close' || i.customId.startsWith('ticket_close:'))) {
       await handleTicketClose(i);
     } else if (i.isButton() && i.customId === 'ticket_close_confirm') {
@@ -1619,6 +1606,8 @@ client.on(Events.MessageCreate, async (msg) => {
     clearTimeout(idleCloseTimers.get(msg.channelId));
     idleCloseTimers.delete(msg.channelId);
   }
+
+  if (meta.submittedForm) return;
 
   if (!AI_ENABLED) {
     if (acknowledgedTickets.has(msg.channelId)) return;

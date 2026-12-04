@@ -6,7 +6,7 @@ const pending = new Set();
 export function appealCloseId(meta) {
   const type = meta.kind === 'ticket' ? meta.value : 'complaint';
   const steamId = meta.kind === 'complaint' && /^\d{15,18}$/.test(meta.key) ? meta.key : '';
-  return `ticket_close:${meta.userId}:${type}:${steamId}`;
+  return `ticket_close:${meta.userId}:${type}:${steamId}${meta.submittedForm ? ':form' : ''}`;
 }
 
 function readWelcome(message, botId) {
@@ -14,10 +14,10 @@ function readWelcome(message, botId) {
   const components = message.components.flatMap((component) => component.components ?? []);
   const close = components.flatMap((component) => component.components ?? [])
     .find((button) => button.customId?.startsWith('ticket_close:'));
-  const match = close?.customId.match(/^ticket_close:(\d{17,20}):(question|unban|staff|other|complaint):(\d{15,18})?$/);
+  const match = close?.customId.match(/^ticket_close:(\d{17,20}):(question|unban|staff|other|complaint):(\d{15,18})?(?::(form))?$/);
   if (!match) return null;
-  const [, userId, type, steamId] = match;
-  if (type !== 'complaint') return { kind: 'ticket', userId, value: type };
+  const [, userId, type, steamId, form] = match;
+  if (type !== 'complaint') return { kind: 'ticket', userId, value: type, submittedForm: Boolean(form) };
   const display = components.flatMap((component) => component.content?.split('\n') ?? [])
     .find((line) => line.startsWith('> Игрок: '))?.slice('> Игрок: '.length);
   if (!display) return null;
